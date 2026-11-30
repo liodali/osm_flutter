@@ -9,6 +9,7 @@ injector. It watches a run log for armed points and taps each one with AXe
 coordinates in pixels: pass the device pixel ratio as --scale):
 
     PROBE armed: <phase> at (x, y)[ long-press]
+    PROBE armed: drag at (x1, y1) to (x2, y2)
     TYPED_ROUTES: taps armed: <phase> at (x, y)[ long-press]
 
     cd example
@@ -34,7 +35,7 @@ import time
 
 LINE = re.compile(
     r"(?:PROBE armed|TYPED_ROUTES: taps armed): ([\w()-]+) at "
-    r"\(([\d.]+), ([\d.]+)\)( long-press)?"
+    r"\(([\d.]+), ([\d.]+)\)(?: to \(([\d.]+), ([\d.]+)\))?( long-press)?"
 )
 END = ("PROBE done", "EXIT=")
 SHOT = re.compile(r"PROBE screenshot: ([\w()\-]+)")
@@ -97,6 +98,10 @@ def mac_click(x: int, y: int, hold_seconds: float) -> str:
     cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
     moved, down, up, button, hid = 5, 1, 2, 0, 0
     point = CGPoint(x, y)
+    # The real cursor must sit on the target: raw mouse forwarding on macOS
+    # turns the offset between a posted event and the cursor into drags.
+    cg.CGWarpMouseCursorPosition.argtypes = [CGPoint]
+    cg.CGWarpMouseCursorPosition(point)
     for kind in (moved, down):
         cg.CGEventPost(hid, cg.CGEventCreateMouseEvent(None, kind, point, button))
         time.sleep(0.05)
@@ -112,8 +117,13 @@ def tap(args, x: float, y: float, long_press: bool) -> str:
         activate(args.macos)
         started = time.time()
         sx, sy, _, _ = mac_point(args, x, y)
-        hold = args.long_press_seconds if long_press else 0.05
-        return f"screen ({sx}, {sy}) {mac_click(sx, sy, hold)} " \
+        if long_press:
+            # With raw mouse forwarding, motion of the real mouse while the
+            # synthetic button is down is a drag: wait for the mouse to be
+            # idle and retry the hold if it moved.
+            note = mac_hold_quiet(sx, sy, args.long_press_seconds)
+            return f"screen ({sx}, {sy}) {note} in {time.time() - started:.1f}s"
+        return f"screen ({sx}, {sy}) {mac_click(sx, sy, 0.05)} " \
                f"in {time.time() - started:.1f}s"
     if args.udid:
         command = [
@@ -141,6 +151,88 @@ def tap(args, x: float, y: float, long_press: bool) -> str:
     )
 
 
+def mouse_idle_seconds() -> float:
+    """Seconds since the real mouse last moved or a button changed."""
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    cg.CGEventSourceSecondsSinceLastEventType.argtypes = [ctypes.c_int32, ctypes.c_uint32]
+    cg.CGEventSourceSecondsSinceLastEventType.restype = ctypes.c_double
+    # Motion only: our own posted button events must not count as motion.
+    hid, moved, dragged = 0, 5, 6
+    return min(cg.CGEventSourceSecondsSinceLastEventType(hid, k) for k in (moved, dragged))
+
+
+def mac_hold_quiet(x: int, y: int, hold_seconds: float, attempts: int = 12) -> str:
+    """Hold the left button at (x, y) with the real mouse idle; retry when
+    the user's mouse moved during the hold (that would be a drag)."""
+    for attempt in range(1, attempts + 1):
+        deadline = time.time() + 60
+        while mouse_idle_seconds() < 3 and time.time() < deadline:
+            time.sleep(0.25)
+        mac_click(x, y, hold_seconds)
+        if mouse_idle_seconds() >= hold_seconds * 0.9:
+            return f"CGEvent hold posted (attempt {attempt})"
+        time.sleep(0.5)
+    return f"CGEvent hold posted, mouse was moving during all {attempts} attempts"
+
+
+def drag(args, x1: float, y1: float, x2: float, y2: float) -> str:
+    """A slow drag from (x1, y1) to (x2, y2); reports the start time so the
+    probe's `firstAt` yields the first-event latency."""
+    if args.macos:
+        activate(args.macos)
+        sx, sy, _, _ = mac_point(args, x1, y1)
+        ex, ey, _, _ = mac_point(args, x2, y2)
+        return f"screen ({sx}, {sy})->({ex}, {ey}) {mac_drag(sx, sy, ex, ey, args.drag_seconds)}"
+    if args.udid:
+        command = [
+            "axe", "swipe", "--start-x", f"{x1:.1f}", "--start-y", f"{y1:.1f}",
+            "--end-x", f"{x2:.1f}", "--end-y", f"{y2:.1f}",
+            "--duration", str(args.drag_seconds), "--udid", args.udid,
+        ]
+    else:
+        command = [
+            "adb", "-s", args.adb, "shell", "input", "swipe",
+            f"{x1:.0f}", f"{y1:.0f}", f"{x2:.0f}", f"{y2:.0f}",
+            str(int(args.drag_seconds * 1000)),
+        ]
+    started_ms = int(time.time() * 1000)
+    result = subprocess.run(command, capture_output=True, text=True)
+    note = (result.stderr or result.stdout).strip().splitlines()
+    return (
+        f"startedAt={started_ms} exit {result.returncode} in "
+        f"{time.time() - started_ms / 1000:.1f}s"
+        f"{': ' + note[-1][:120] if note and result.returncode else ''}"
+    )
+
+
+def mac_drag(x1: int, y1: int, x2: int, y2: int, seconds: float) -> str:
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+
+    class CGPoint(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+    cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+    cg.CGEventCreateMouseEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, CGPoint, ctypes.c_uint32]
+    cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    moved, down, up, dragged, button, hid = 5, 1, 2, 6, 0, 0
+    cg.CGWarpMouseCursorPosition.argtypes = [CGPoint]
+    cg.CGWarpMouseCursorPosition(CGPoint(x1, y1))
+    cg.CGEventPost(hid, cg.CGEventCreateMouseEvent(None, moved, CGPoint(x1, y1), button))
+    time.sleep(0.05)
+    cg.CGEventPost(hid, cg.CGEventCreateMouseEvent(None, down, CGPoint(x1, y1), button))
+    steps = 30
+    for i in range(1, steps + 1):
+        time.sleep(seconds / steps)
+        t = i / steps
+        point = CGPoint(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t)
+        # Left-mouse-dragged, not mouse-moved: only the former reaches
+        # NSView.mouseDragged(with:) while the button is down.
+        cg.CGEventPost(hid, cg.CGEventCreateMouseEvent(None, dragged, point, button))
+        cg.CGWarpMouseCursorPosition(point)
+    cg.CGEventPost(hid, cg.CGEventCreateMouseEvent(None, up, CGPoint(x2, y2), button))
+    return "CGEvent drag posted"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     target = parser.add_mutually_exclusive_group(required=True)
@@ -154,6 +246,7 @@ def main() -> int:
                              "(Android device pixel ratio)")
     parser.add_argument("--max-minutes", type=float, default=15)
     parser.add_argument("--long-press-seconds", type=float, default=1.2)
+    parser.add_argument("--drag-seconds", type=float, default=1.5)
     parser.add_argument("--shots", default="/tmp/typed_routes_shots",
                         help="directory for the probe's screenshots")
     args = parser.parse_args()
@@ -203,8 +296,16 @@ def main() -> int:
             match = LINE.search(line)
             if not match:
                 continue
-            phase, x, y, long_press = match.groups()
+            phase, x, y, x2, y2, long_press = match.groups()
             px, py = float(x) * args.scale, float(y) * args.scale
+            if x2 is not None:
+                action = drag(args, px, py, float(x2) * args.scale, float(y2) * args.scale)
+                print(
+                    f"{time.strftime('%H:%M:%S')} {phase}: drag ({px:.1f}, {py:.1f}) -> "
+                    f"({float(x2) * args.scale:.1f}, {float(y2) * args.scale:.1f}) -> {action}",
+                    flush=True,
+                )
+                continue
             print(
                 f"{time.strftime('%H:%M:%S')} {phase}: tap ({px:.1f}, {py:.1f})"
                 f"{' long-press' if long_press else ''} -> "
