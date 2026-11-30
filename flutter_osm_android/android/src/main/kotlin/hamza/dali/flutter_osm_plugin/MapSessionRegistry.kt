@@ -1,6 +1,7 @@
 package hamza.dali.flutter_osm_plugin
 
 import android.app.Activity
+import android.os.Bundle
 import hamza.dali.flutter_osm_plugin.mapscore.MapSession
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import java.util.concurrent.ConcurrentHashMap
@@ -12,8 +13,9 @@ import java.util.concurrent.ConcurrentHashMap
  * view. Keeping this ownership in the factory avoids the old single
  * `lateinit`-view behavior and gives the JNI bridge one lookup point.
  */
-class MapSessionRegistry {
+class MapSessionRegistry : ActivityPluginBinding.OnSaveInstanceStateListener {
     companion object {
+        private const val STATE_KEY_PREFIX = "hamza.dali.osm.view_"
         private val exposedRegistries = ConcurrentHashMap.newKeySet<MapSessionRegistry>()
 
         internal fun expose(registry: MapSessionRegistry) {
@@ -50,10 +52,8 @@ class MapSessionRegistry {
         activityBinding?.let { binding ->
             view.setActivity(binding.activity)
             binding.addActivityResultListener(view)
-            if (view is ActivityPluginBinding.OnSaveInstanceStateListener) {
-                binding.addOnSaveStateListener(view)
-            }
         }
+        replayRestoredState(view)
     }
 
     fun get(viewId: Int): MapSession? = sessions[viewId]
@@ -61,9 +61,6 @@ class MapSessionRegistry {
     fun unregister(viewId: Int, session: MapSession) {
         if (sessions[viewId] === session && sessions.remove(viewId, session)) {
             activityBinding?.removeActivityResultListener(session)
-            if (session is ActivityPluginBinding.OnSaveInstanceStateListener) {
-                activityBinding?.removeOnSaveStateListener(session)
-            }
             session.setActivity(null)
         }
     }
@@ -71,27 +68,70 @@ class MapSessionRegistry {
     fun attachActivity(binding: ActivityPluginBinding) {
         detachActivity()
         activityBinding = binding
+        binding.addOnSaveStateListener(this)
         val activity = binding.activity
         sessions.values.forEach { view ->
             view.setActivity(activity)
             binding.addActivityResultListener(view)
-            if (view is ActivityPluginBinding.OnSaveInstanceStateListener) {
-                binding.addOnSaveStateListener(view)
-            }
         }
     }
 
     fun detachActivity() {
         val binding = activityBinding ?: return
+        binding.removeOnSaveStateListener(this)
         sessions.values.forEach { view ->
             binding.removeActivityResultListener(view)
-            if (view is ActivityPluginBinding.OnSaveInstanceStateListener) {
-                binding.removeOnSaveStateListener(view)
-            }
             view.setActivity(null)
         }
         activityBinding = null
     }
+
+    /** Every live session that owns save state writes it under its view id. */
+    override fun onSaveInstanceState(bundle: Bundle) {
+        sessions.values.forEach { session ->
+            val listener = session as? ActivityPluginBinding.OnSaveInstanceStateListener
+                ?: return@forEach
+            val state = Bundle()
+            listener.onSaveInstanceState(state)
+            bundle.putBundle(stateKey(session.viewId), state)
+        }
+    }
+
+    /**
+     * The activity was recreated: keep the state for sessions that register
+     * later and deliver to the ones already live.
+     */
+    override fun onRestoreInstanceState(bundle: Bundle?) {
+        if (bundle == null) return
+        readSavedViews(bundle).forEach { (viewId, state) -> restored.offer(viewId, state) }
+        sessions.values.forEach(::replayRestoredState)
+    }
+
+    /**
+     * Reads every view's saved state out of the activity bundle. Tests
+     * replace it: `android.os.Bundle` does not run on the JVM.
+     */
+    internal var readSavedViews: (Bundle) -> Map<Int, Bundle> = { bundle ->
+        bundle.keySet()
+            .filter { it.startsWith(STATE_KEY_PREFIX) }
+            .mapNotNull { key ->
+                val viewId = viewIdFrom(key) ?: return@mapNotNull null
+                bundle.getBundle(key)?.let { viewId to it }
+            }
+            .toMap()
+    }
+
+    private val restored = RestoredStateQueue<Bundle>()
+
+    private fun replayRestoredState(session: MapSession) {
+        val state = restored.take(session.viewId) ?: return
+        (session as? ActivityPluginBinding.OnSaveInstanceStateListener)
+            ?.onRestoreInstanceState(state)
+    }
+
+    private fun stateKey(viewId: Int) = "$STATE_KEY_PREFIX$viewId"
+
+    private fun viewIdFrom(key: String) = key.removePrefix(STATE_KEY_PREFIX).toIntOrNull()
 
     fun setActivity(activity: Activity?) {
         sessions.values.forEach { it.setActivity(activity) }

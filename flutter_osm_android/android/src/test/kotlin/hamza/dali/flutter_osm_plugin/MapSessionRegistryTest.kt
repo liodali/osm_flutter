@@ -155,49 +155,32 @@ class MapSessionRegistryTest {
     }
 
     @Test
-    fun `attachActivity wires save and restore for sessions that support it`() {
+    fun `attachActivity registers the registry as the one save and restore listener`() {
         val session = SaveRestoreFakeSession(viewId = 1)
         val plain = FakeMapSession(viewId = 2)
         val registry = MapSessionRegistry()
         registry.register(session)
         registry.register(plain)
         val binding = FakeActivityBinding()
-
         registry.attachActivity(binding)
-
-        assertEquals(listOf(session), binding.saveStateListeners)
+        assertEquals(listOf(registry), binding.saveStateListeners)
         assertEquals(2, binding.activityResultListeners.size)
     }
 
     @Test
-    fun `sessions registered while attached get save and restore wiring`() {
-        val registry = MapSessionRegistry()
-        val binding = FakeActivityBinding()
-        registry.attachActivity(binding)
-
-        val session = SaveRestoreFakeSession(viewId = 3)
-        registry.register(session)
-
-        assertTrue(binding.saveStateListeners.contains(session))
-        assertTrue(binding.activityResultListeners.contains(session))
-    }
-
-    @Test
-    fun `detachActivity removes save and restore listeners`() {
+    fun `detachActivity removes the save and restore listener`() {
         val session = SaveRestoreFakeSession(viewId = 1)
         val registry = MapSessionRegistry()
         registry.register(session)
         val binding = FakeActivityBinding()
         registry.attachActivity(binding)
-
         registry.detachActivity()
-
         assertTrue(binding.saveStateListeners.isEmpty())
         assertTrue(binding.activityResultListeners.isEmpty())
     }
 
     @Test
-    fun `unregister removes only that session's save and restore listener`() {
+    fun `unregister removes only that session's activity result listener`() {
         val first = SaveRestoreFakeSession(viewId = 1)
         val second = SaveRestoreFakeSession(viewId = 2)
         val registry = MapSessionRegistry()
@@ -205,28 +188,73 @@ class MapSessionRegistryTest {
         registry.register(second)
         val binding = FakeActivityBinding()
         registry.attachActivity(binding)
-
         registry.unregister(first.viewId, first)
         // A stale unregister must not touch the live session's wiring.
         registry.unregister(first.viewId, first)
-
-        assertEquals(listOf(second), binding.saveStateListeners)
+        assertEquals(listOf(registry), binding.saveStateListeners)
+        assertEquals(listOf(second), binding.activityResultListeners)
     }
 
     @Test
-    fun `reattachment moves save and restore listeners to the new binding`() {
+    fun `reattachment moves the save and restore listener to the new binding`() {
         val session = SaveRestoreFakeSession(viewId = 1)
         val registry = MapSessionRegistry()
         registry.register(session)
         val first = FakeActivityBinding()
         val second = FakeActivityBinding()
-
         registry.attachActivity(first)
         registry.attachActivity(second)
-
         assertTrue(first.saveStateListeners.isEmpty())
         assertTrue(first.activityResultListeners.isEmpty())
-        assertEquals(listOf(session), second.saveStateListeners)
+        assertEquals(listOf(registry), second.saveStateListeners)
+        assertEquals(listOf(session), second.activityResultListeners)
+    }
+
+    @Test
+    fun `restored state reaches a session registered after the restore, once`() {
+        val registry = MapSessionRegistry()
+        registry.attachActivity(FakeActivityBinding())
+        val saved = Bundle()
+        registry.readSavedViews = { mapOf(7 to saved) }
+        // Android restores the activity before Flutter re-creates the
+        // platform view: nobody is registered yet.
+        registry.onRestoreInstanceState(Bundle())
+        val session = SaveRestoreFakeSession(viewId = 7)
+        registry.register(session)
+        assertEquals(listOf<Any?>(saved), session.restored)
+        // Consumed: a replacement session for the same view is not told again.
+        registry.unregister(7, session)
+        val replacement = SaveRestoreFakeSession(viewId = 7)
+        registry.register(replacement)
+        assertTrue(replacement.restored.isEmpty())
+        // A view without saved state is left alone.
+        val other = SaveRestoreFakeSession(viewId = 8)
+        registry.register(other)
+        assertTrue(other.restored.isEmpty())
+    }
+
+    @Test
+    fun `restore is delivered to sessions that are already live`() {
+        val registry = MapSessionRegistry()
+        registry.attachActivity(FakeActivityBinding())
+        val session = SaveRestoreFakeSession(viewId = 4)
+        registry.register(session)
+        val saved = Bundle()
+        registry.readSavedViews = { mapOf(4 to saved) }
+        registry.onRestoreInstanceState(Bundle())
+        assertEquals(listOf<Any?>(saved), session.restored)
+    }
+
+    @Test
+    fun `a null restore and a restore without state deliver nothing`() {
+        val registry = MapSessionRegistry()
+        registry.attachActivity(FakeActivityBinding())
+        val session = SaveRestoreFakeSession(viewId = 5)
+        registry.register(session)
+        registry.onRestoreInstanceState(null)
+        registry.readSavedViews = { emptyMap() }
+        registry.onRestoreInstanceState(Bundle())
+        assertTrue(session.restored.isEmpty())
     }
 }
 
@@ -461,8 +489,17 @@ private open class FakeMapSession(
 /** Session that also owns activity save/restore, like MapscoreMapSession. */
 private class SaveRestoreFakeSession(viewId: Int) :
     FakeMapSession(viewId), ActivityPluginBinding.OnSaveInstanceStateListener {
-    override fun onSaveInstanceState(bundle: Bundle) = Unit
-    override fun onRestoreInstanceState(bundle: Bundle?) = Unit
+    /** Bundles handed to [onRestoreInstanceState], by identity. */
+    val restored = mutableListOf<Bundle?>()
+    var saveCount = 0
+
+    override fun onSaveInstanceState(bundle: Bundle) {
+        saveCount += 1
+    }
+
+    override fun onRestoreInstanceState(bundle: Bundle?) {
+        restored += bundle
+    }
 }
 
 /** Records listener registration; the activity itself is never touched. */
