@@ -32,7 +32,10 @@
 //       typed route's callback count is compared with the legacy plane over
 //       one window instead of an assumed rate. Both planes must deliver at
 //       least four fresh fixes after the flow starts, or the step fails: two
-//       silent providers would otherwise compare as equal.
+//       silent providers would otherwise compare as equal. The window is
+//       sized for the host's rate: Android requests updates with a 15 s
+//       minimum interval on both planes (host configuration), so the
+//       window is 100 s on Android and 60 s elsewhere.
 //   --dart-define=TYPED_ROUTES_GESTURES=true
 //       synthetic map taps through the typed interaction route. Only the
 //       Android harness forwards synthetic pointer events to platform views;
@@ -45,6 +48,24 @@
 //       on one full-screen map. The negotiated route of every family is
 //       recorded for every attachment (see the validation doc), so "typed"
 //       is an observation on each host, not an inference.
+//   --dart-define=TYPED_ROUTES_DENY=true
+//       every location entry point with permission denied, on the typed
+//       map and on the legacy baseline. Each must complete without
+//       hanging, must fail with `GeoPointException`, must deliver no fix,
+//       and must leave the camera usable. (Android used to return
+//       silently from the two stream starts and to surface the host's
+//       `SecurityException` from `enableTracking`; it now matches Apple.)
+//       Arrange the denial before the run: on Android revoke the
+//       permission and set it user-fixed (see the validation doc), on
+//       Apple answer "Don't Allow" to the first-launch prompt. Mutually
+//       exclusive with the location step.
+//   --dart-define=TYPED_ROUTES_TRACKING=true
+//       the tracking sub-step of the families map on its own: enable (fix
+//       arrives, camera follows), disable (fixes stop), re-enable with
+//       stop-follow and an anchor, disable again, camera free. Needs granted
+//       permission and at least one fix per enable, which a stationary Mac
+//       delivers from its cached position; the location step's four fresh
+//       fixes are not required.
 //       Tap events (marker, marker long-press, map, road) are not part of
 //       this harness: Apple maps take their touches from UIKit/AppKit and
 //       the test binding cannot deliver them, and on Android a
@@ -66,6 +87,7 @@
 // observes which route each family negotiated.
 // ignore_for_file: implementation_imports, invalid_use_of_visible_for_testing_member, depend_on_referenced_packages
 import 'dart:async';
+import 'dart:io' show File, FileMode;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/foundation.dart';
@@ -76,10 +98,20 @@ import 'package:flutter_osm_plugin/flutter_osm_plugin.dart';
 import 'package:flutter_osm_plugin/src/controller/osm/osm_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
+import 'package:path_provider/path_provider.dart';
 
 const _locationStep = bool.fromEnvironment('TYPED_ROUTES_LOCATION');
 const _gestureStep = bool.fromEnvironment('TYPED_ROUTES_GESTURES');
 const _familiesStep = bool.fromEnvironment('TYPED_ROUTES_FAMILIES');
+const _denyStep = bool.fromEnvironment('TYPED_ROUTES_DENY');
+const _trackingStep = bool.fromEnvironment('TYPED_ROUTES_TRACKING');
+
+/// Optional file that receives every record as it is written: an absolute
+/// path, or a name resolved against the app's documents directory. The test
+/// runner's own channel can go quiet on a device; on Android the log is
+/// read back with `adb shell run-as <package> cat files/<name>`.
+const _deviceLog = String.fromEnvironment('TYPED_ROUTES_DEVICE_LOG');
+String? _deviceLogPath;
 
 final _target = GeoPoint(latitude: 48.8566, longitude: 2.3522);
 final _other = GeoPoint(latitude: 51.5072, longitude: -0.1276);
@@ -427,6 +459,10 @@ Future<void> _runFamilies(
     'typed=$routes',
   );
   _expectDefaultRoutes(routes, 'the families map', currentHost: currentHost);
+  record(
+    'icons: custom user-location marker mounted at initialization '
+    '(icon family ${routes.contains('icons') ? 'typed' : 'legacy'})',
+  );
 
   // ---- markers: the public query proves what the commands applied ----
   final second = GeoPoint(
@@ -564,10 +600,51 @@ Future<void> _runFamilies(
     '${routeKm == null ? '' : ', drawRoad ${routeKm}km'}',
   );
 
-  // ---- tracking (needs the location step's permission and fix) ----
-  if (_locationStep) {
+  // ---- tracking (needs permission and a fix: the location step's, or
+  // the host's own cached fix for a stationary Mac) ----
+  if (_locationStep || _trackingStep) {
+    // Every platform call is bounded: a call that never replies must fail
+    // by name, not hang the run.
+    Future<T> within<T>(Future<T> call, String what) => call.timeout(
+      const Duration(seconds: 30),
+      onTimeout: () => fail('$what did not reply within 30 s'),
+    );
+
+    Future<void> expectCameraOnFix(String when) async {
+      await Future<void>.delayed(const Duration(seconds: 2));
+      final fix = locations.last;
+      final center = await within(controller.centerMap, 'centerMap');
+      expect(
+        _near(center.latitude, fix.latitude, 5e-3) &&
+            _near(center.longitude, fix.longitude, 5e-3),
+        isTrue,
+        reason:
+            '$when: the camera must be on the fix: '
+            'center=$center fix=${fix.latitude}/${fix.longitude}',
+      );
+    }
+
+    Future<int> expectFixesStop(String when) async {
+      final beforeStop = locations.length;
+      await within(controller.disabledTracking(), 'disabledTracking');
+      await Future<void>.delayed(_locationQuietWindow);
+      final late = locations.length - beforeStop;
+      expect(
+        late,
+        0,
+        reason: '$when: disabledTracking must stop the fixes ($late arrived)',
+      );
+      return beforeStop;
+    }
+
+    // The camera starts away from the fix so following is observable.
+    await within(controller.moveTo(_other, animate: false), 'moveTo');
     locations.clear();
-    await controller.enableTracking(enableStopFollow: false);
+    await within(
+      controller.enableTracking(enableStopFollow: false),
+      'enableTracking',
+    );
+    record('tracking: enableTracking replied, waiting for a fix');
     expect(
       await _until(
         () => locations.isNotEmpty,
@@ -576,10 +653,58 @@ Future<void> _runFamilies(
       isTrue,
       reason: 'enableTracking must deliver fixes',
     );
-    await controller.disabledTracking();
+    await expectCameraOnFix('enableTracking');
+    record('tracking: following confirmed (${locations.length} fix(es))');
+    final firstFixes = await expectFixesStop('enableTracking');
+    record('tracking: disabledTracking stopped the fixes');
+
+    await within(controller.moveTo(_other, animate: false), 'moveTo');
+    locations.clear();
+    await within(
+      controller.enableTracking(
+        enableStopFollow: true,
+        anchor: Anchor.left,
+        useDirectionMarker: true,
+      ),
+      'enableTracking(stopFollow, anchor)',
+    );
+    expect(
+      await _until(
+        () => locations.isNotEmpty,
+        timeout: const Duration(seconds: 30),
+      ),
+      isTrue,
+      reason:
+          'enableTracking with stop-follow and an anchor must deliver '
+          'fixes',
+    );
+    await expectCameraOnFix('enableTracking(stopFollow, anchor)');
+    final secondFixes = await expectFixesStop('enableTracking(stopFollow)');
+    record('tracking: re-enabled with stop-follow + anchor, stopped again');
+
+    // With tracking off, the camera stays where it is put.
+    await within(controller.moveTo(_other, animate: false), 'moveTo');
+    record('tracking: moved away with tracking off');
+    await Future<void>.delayed(const Duration(milliseconds: 1500));
+    record('tracking: quiet second elapsed, querying the camera');
+    final freeCenter = await within(controller.centerMap, 'centerMap');
+    record('tracking: camera query replied $freeCenter');
+    expect(
+      _near(freeCenter.latitude, _other.latitude, 1e-4) &&
+          _near(freeCenter.longitude, _other.longitude, 1e-4),
+      isTrue,
+      reason:
+          'with tracking disabled the camera must stay where it was '
+          'put: $freeCenter',
+    );
+    await within(controller.moveTo(_target, animate: false), 'moveTo(target)');
+    record('tracking: back on the target');
     record(
-      'tracking: enableTracking delivered ${locations.length} fix(es), '
-      'disabledTracking ok',
+      'tracking: followed the fix onto the camera (first run $firstFixes '
+      'fix(es)); disabledTracking stopped the fixes (0 in '
+      '${_locationQuietWindow.inSeconds} s); re-enabled '
+      'with enableStopFollow + anchor ($secondFixes fix(es)); camera free '
+      'after disable',
     );
   }
 
@@ -703,6 +828,76 @@ void _expectVisibleBounds(BoundingBox bounds, GeoPoint center) {
   );
 }
 
+/// Permission-denial contract of one attachment: every location entry
+/// point completes with `GeoPointException`, delivers no fix, and leaves
+/// the camera usable (and where it was).
+Future<void> _expectPermissionDenied(
+  MapController controller, {
+  required String name,
+  required int Function() fixCount,
+  required void Function(String) record,
+}) async {
+  final outcomes = <String, String>{};
+  final entryPoints = <String, Future<void> Function()>{
+    'currentLocation': controller.currentLocation,
+    'myLocation': controller.myLocation,
+    'startLocationUpdating': controller.startLocationUpdating,
+    'enableTracking': controller.enableTracking,
+  };
+  final startCenter = await controller.centerMap;
+  for (final entry in entryPoints.entries) {
+    final before = fixCount();
+    try {
+      // Generous: a first-launch prompt is answered by a person on a
+      // device, and the answer must reach the pending call.
+      await entry.value().timeout(const Duration(seconds: 120));
+      outcomes[entry.key] = 'returned';
+    } on TimeoutException {
+      fail('$name: ${entry.key} never completed with permission denied');
+    } on GeoPointException catch (error) {
+      outcomes[entry.key] = 'GeoPointException(${error.errorMessage()})';
+    } on Exception catch (error) {
+      outcomes[entry.key] = error.toString();
+    }
+    expect(
+      fixCount(),
+      before,
+      reason: '$name: ${entry.key} must not deliver a fix when denied',
+    );
+    expect(
+      outcomes[entry.key],
+      startsWith('GeoPointException('),
+      reason:
+          '$name: ${entry.key} must fail with GeoPointException when '
+          'permission is denied, got ${outcomes[entry.key]}',
+    );
+  }
+  await Future<void>.delayed(const Duration(seconds: 3));
+  expect(
+    fixCount(),
+    0,
+    reason: '$name: no fix may arrive while permission is denied',
+  );
+  final away = GeoPoint(latitude: 48.86, longitude: 2.36);
+  await controller.moveTo(away, animate: false);
+  final center = await controller.centerMap;
+  expect(
+    _near(center.latitude, away.latitude, 1e-4) &&
+        _near(center.longitude, away.longitude, 1e-4),
+    isTrue,
+    reason:
+        '$name: the camera must keep working after a denied request: '
+        '$center',
+  );
+  // Later steps count region events against this position.
+  await controller.moveTo(startCenter, animate: false);
+  record(
+    'permission denied ($name): '
+    '${outcomes.entries.map((e) => '${e.key}=${e.value}').join('; ')}; '
+    'no fix arrived; camera ok',
+  );
+}
+
 Widget _twoMaps(
   MapController first,
   MapController second, {
@@ -735,6 +930,14 @@ Widget _twoMaps(
   );
 }
 
+/// How long a silent stream proves "stopped" at the host's update rate:
+/// Android requests location updates with a 15 s minimum interval, Apple
+/// delivers about once a second.
+final Duration _locationQuietWindow =
+    defaultTargetPlatform == TargetPlatform.android
+    ? const Duration(seconds: 20)
+    : const Duration(seconds: 3);
+
 /// Pumps until [condition] holds or [timeout] elapses.
 Future<bool> _until(
   bool Function() condition, {
@@ -755,17 +958,36 @@ void main() {
   void record(String line) {
     log.writeln(line);
     debugPrint('TYPED_ROUTES: $line');
+    final path = _deviceLogPath ?? _deviceLog;
+    if (path.isNotEmpty) {
+      final file = File(path).openSync(mode: FileMode.append);
+      file.writeStringSync('${DateTime.now().toIso8601String()} $line\n');
+      file.closeSync();
+    }
   }
 
-  testWidgets('all typed routes together: attach, parity, isolation, '
-      'disposal, recreation${_locationStep ? ', location' : ''}'
-      '${_gestureStep ? ', gestures' : ''}', (tester) async {
+  Future<void> runHarness(WidgetTester tester) async {
+    if (_deviceLog.isNotEmpty && !_deviceLog.startsWith('/')) {
+      final documents = await getApplicationDocumentsDirectory();
+      _deviceLogPath = '${documents.path}/$_deviceLog';
+    }
+
+    // Launched without the test tool (`flutter run -t` or a plain `am start`),
+    // the body can run before the engine attaches the surface; a zero-size
+    // view would create every map at 0x0 and nothing would become ready.
+    final view = tester.view;
+    final sized = DateTime.now().add(const Duration(seconds: 10));
+    while (view.physicalSize == Size.zero && DateTime.now().isBefore(sized)) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+
     // ---- the shipped defaults must stay the combined typed configuration ----
     _expectTypedDefaults();
 
     // ---- attachment + readiness (route per the host's negotiation) ----
     var firstReady = false;
     var secondReady = false;
+    var typedFixes = 0;
     final first = MapController.withPosition(initPosition: _target);
     final second = MapController.withPosition(initPosition: _other);
     final firstRegions = _Values<Region>(first.listenerRegionIsChanging);
@@ -777,6 +999,7 @@ void main() {
         second,
         onFirstReady: (ready) => firstReady = ready,
         onSecondReady: (ready) => secondReady = ready,
+        onFirstLocation: (_) => typedFixes++,
       ),
     );
     expect(
@@ -903,6 +1126,16 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 1500));
     record('absolute bounds: valid, contain center, shrink after zoom');
 
+    // ---- optional permission-denial step (typed map) ----
+    if (_denyStep) {
+      await _expectPermissionDenied(
+        first,
+        name: 'typed',
+        fixCount: () => typedFixes,
+        record: record,
+      );
+    }
+
     // ---- two-map isolation ----
     await Future<void>.delayed(const Duration(milliseconds: 1500));
     final secondBefore = secondRegions.values.length;
@@ -1027,7 +1260,7 @@ void main() {
         legacyFresh = fresh(legacyArrivalMs);
         return typedFresh.length >= minFreshFixes &&
             legacyFresh.length >= minFreshFixes;
-      }, timeout: const Duration(seconds: 60));
+      }, timeout: const Duration(seconds: 100));
       await first.stopLocationUpdating();
       await legacyLocation.stopLocationUpdating();
       expect(
@@ -1188,6 +1421,7 @@ void main() {
     );
 
     var legacyReady = false;
+    var legacyFixes = 0;
     final legacy = MapController.withPosition(initPosition: _target);
     final legacyRegions = _Values<Region>(legacy.listenerRegionIsChanging);
     await tester.pumpWidget(
@@ -1202,6 +1436,7 @@ void main() {
                   controller: legacy,
                   osmOption: _legacyRoutes,
                   onMapIsReady: (ready) => legacyReady = ready,
+                  onLocationChanged: (_) => legacyFixes++,
                 ),
               ),
               const Expanded(child: SizedBox.shrink()),
@@ -1254,6 +1489,14 @@ void main() {
           'typed=$typedQueryBox legacy=$legacyQueryBox',
     );
     legacyRegions.dispose(legacy.listenerRegionIsChanging);
+    if (_denyStep) {
+      await _expectPermissionDenied(
+        legacy,
+        name: 'legacy',
+        fixCount: () => legacyFixes,
+        record: record,
+      );
+    }
     await tester.pumpWidget(const SizedBox.shrink());
     await Future<void>.delayed(const Duration(milliseconds: 800));
     expect(tester.takeException(), isNull);
@@ -1264,5 +1507,18 @@ void main() {
     );
 
     debugPrint('TYPED_ROUTES_SUMMARY\n$log');
+    record('harness completed');
+  }
+
+  testWidgets('all typed routes together: attach, parity, isolation, '
+      'disposal, recreation${_locationStep ? ', location' : ''}'
+      '${_gestureStep ? ', gestures' : ''}'
+      '${_denyStep ? ', permission denial' : ''}', (tester) async {
+    try {
+      await runHarness(tester);
+    } catch (error, stack) {
+      record('FAILED: $error\n$stack');
+      rethrow;
+    }
   });
 }
