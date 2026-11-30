@@ -206,6 +206,7 @@ class _OSMFlutterState extends State<OSMFlutter> {
               : OSMMap(
                   controller: widget.controller,
                   userTrackingOption: widget.osmOption.userTrackingOption,
+                  onGeoPointLongPress: widget.onGeoPointLongPress,
                   onGeoPointClicked: widget.onGeoPointClicked,
                   onLocationChanged: widget.onLocationChanged,
                   onMapMoved: widget.onMapMoved,

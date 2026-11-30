@@ -52,6 +52,7 @@ class const OSMMapWidget({
   required this.controller,
   this.userTrackingOption,
   this.onGeoPointClicked,
+  this.onGeoPointLongPress,
   this.onLocationChanged,
   this.onMapMoved,
   required this.mapIsReadyListener,
@@ -88,6 +89,7 @@ class const OSMMapWidget({
   final BaseMapController controller;
   final UserTrackingOption? userTrackingOption;
   final OnGeoPointClicked? onGeoPointClicked;
+  final OnGeoPointClicked? onGeoPointLongPress;
   final OnLocationChanged? onLocationChanged;
   final OnMapMoved? onMapMoved;
   final ValueNotifier<bool> mapIsReadyListener;
@@ -153,6 +155,7 @@ class const OSMMapWidget({
           userTrackingOption ?? controller.initMapWithUserPosition,
       staticPoints: staticPoints,
       onGeoPointClicked: onGeoPointClicked,
+      onGeoPointLongPress: onGeoPointLongPress,
       onLocationChanged: onLocationChanged,
       onMapMoved: onMapMoved,
       mapIsReadyListener: mapIsReadyListener,

@@ -6,7 +6,7 @@ Widget getWidget({
   required BaseMapController controller,
   UserTrackingOption? userTrackingOption,
   OnGeoPointClicked? onGeoPointClicked,
-  OnGeoPointClicked? onGeoPointLongPressed,
+  OnGeoPointClicked? onGeoPointLongPress,
   OnLocationChanged? onLocationChanged,
   OnMapMoved? onMapMoved,
   required ValueNotifier<bool> mapIsReadyListener,
@@ -32,7 +32,7 @@ class const OSMMapWidget({
   required this.controller,
   this.userTrackingOption,
   this.onGeoPointClicked,
-  this.onGeoPointLongPressed,
+  this.onGeoPointLongPress,
   this.onLocationChanged,
   this.onMapMoved,
   required this.mapIsReadyListener,
@@ -70,7 +70,7 @@ class const OSMMapWidget({
   final BaseMapController controller;
   final UserTrackingOption? userTrackingOption;
   final OnGeoPointClicked? onGeoPointClicked;
-  final OnGeoPointClicked? onGeoPointLongPressed;
+  final OnGeoPointClicked? onGeoPointLongPress;
   final OnLocationChanged? onLocationChanged;
   final OnMapMoved? onMapMoved;
   final ValueNotifier<bool> mapIsReadyListener;

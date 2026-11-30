@@ -181,6 +181,7 @@ class _OSMMapState extends State<OSMMap> {
       isPicker: widget.isPicker,
       mapIsLoading: widget.mapIsLoading,
       onGeoPointClicked: widget.onGeoPointClicked,
+      onGeoPointLongPress: widget.onGeoPointLongPress,
       onLocationChanged: widget.onLocationChanged,
       onMapMoved: widget.onMapMoved,
       onMapIsReady: widget.onMapIsReady,
