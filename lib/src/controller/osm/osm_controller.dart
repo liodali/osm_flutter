@@ -499,7 +499,7 @@ final class MobileOSMController extends IBaseOSMController {
     if (defaultTargetPlatform == TargetPlatform.android) {
       bool granted = await _osmFlutterState.requestPermission();
       if (!granted) {
-        throw Exception("Location permission not granted");
+        throw GeoPointException(msg: "Location permission not granted");
       }
     }
     // bool isEnabled = await _osmFlutterState.checkService();
@@ -515,7 +515,7 @@ final class MobileOSMController extends IBaseOSMController {
     if (defaultTargetPlatform == TargetPlatform.android) {
       bool granted = await _osmFlutterState.requestPermission();
       if (!granted) {
-        throw Exception("Location permission not granted");
+        throw GeoPointException(msg: "Location permission not granted");
       }
     }
     return await osmPlatform.myLocation(_idMap);
