@@ -6,6 +6,22 @@
   mutation, and stays on the legacy `MethodChannel` when the host does not
   advertise it. Public APIs, streams, payloads and event rates are identical
   on either route.
+- **Fixed (Android):** every location command (`currentLocation`,
+  `myLocation`, `startLocationUpdating`, `enableTracking`) fails with
+  `GeoPointException('Location permission not granted')` when the location
+  permission is denied, instead of returning silently or surfacing the
+  host's `SecurityException`; Apple already behaved this way. Map restoration
+  after an Android activity recreation now reaches `mapRestored()` through
+  the typed lifecycle route (the restored state was dropped before the
+  recreated map existed).
+- **Fixed: `OSMFlutter.onGeoPointLongPress` is now invoked.** The callback
+  was dropped inside the widget tree on every platform, so a marker long
+  press never reached the application. On Apple the engine also never
+  detected a long press on macOS (a click recognizer sent down and up
+  back to back) and hit-tested it where a drifting finger was instead of
+  where it went down on iOS; `OSMMapCoreIOSFramework` is pinned to 0.9.3
+  (maps-core 4.0.1-spm.3), which fixes both. Verified on macOS on both
+  routes: one `onGeoPointLongPress` per hold, no trailing tap.
 - Older Android hosts (`flutter_osm_android` 0.4.1 and earlier) keep working:
   they predate the capability probe, so every family falls back to the legacy
   route and no route selection is sent. JNI attachments keep the legacy event

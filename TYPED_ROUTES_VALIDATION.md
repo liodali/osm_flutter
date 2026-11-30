@@ -370,12 +370,12 @@ failures).
 | Check | Android (emulator) | iOS (simulator) | macOS |
 |---|---|---|---|
 | 1 Attachment | harness passed | harness passed | harness passed |
-| 2 Payload parity | region, location, marker/map/road taps passed (probe, real input); shapes/roads visuals pending (software GPU) | region, location, marker/map/road taps passed (probe); shapes/roads visuals passed | region, marker/map/road taps passed (probe); shapes/roads visuals passed |
+| 2 Payload parity | region, location, marker/map/road taps passed (probe, real input); shapes/roads visuals passed on a device (A33 `screencap`, typed = legacy) | region, location, marker/map/road taps passed (probe); shapes/roads visuals passed | region, marker/map/road taps passed (probe); shapes/roads visuals passed |
 | 3 Two maps | harness passed; typed + legacy maps live together passed (probe and location step) | harness passed; typed + legacy maps live together passed | harness passed; both planes live together in the probe |
-| 4 Recreation | attachment recreation passed; activity restoration pending | attachment recreation passed | harness passed (typed); `manual_macos_checks` lifecycle pending |
-| 5 Permissions | granted path passed; deny/`GeoPointException` pending | granted path passed; prompt allow/deny pending | allow prompt exercised once (a fix was delivered); deny pending |
+| 4 Recreation | attachment recreation passed; activity restoration passed on a device after Finding N (`recreate()`, `mapRestored` once each) | attachment recreation passed | harness passed (typed); `manual_macos_checks` lifecycle pending |
+| 5 Permissions | granted path passed; deny passed on a device (A33) on both planes after Finding M | granted path passed on a device (iPhone 12 mini (iOS 27.2.1, device): fixes flowed); deny pending (needs Settings → None) | allow prompt exercised once (a fix was delivered); deny pending |
 | 6 Disposal | harness passed; no typed route lingers after removal | harness passed; no typed route lingers after removal | harness passed; no typed route lingers after removal |
-| 7 Event rates | location: 4 / 4 fresh fixes, ~15 s cadence identical on both planes, ≥ ~1 s on both; region drag pending | location: 5 / 5 and 10 / 10 fresh fixes, identical cadence, every callback; region drag pending | pending (no location feed on a stationary Mac; permission not yet granted to the example app) |
+| 7 Event rates | location: 4 / 4 fresh fixes per plane at the host's 15 s minimum update interval (device, mock feed); region drag on a device: 21 events at 99–115 ms (mean 104) on both planes | location: 5 / 5 and 10 / 10 fresh fixes, identical cadence, every callback; on the iPhone 12 mini (iOS 27.2.1, device): 4 / 4 per plane at an identical ~6.0 s cadence, drag 9–28 ms spacing (124 events) by hand | tracking sub-step passed on the Mac's own fixes (2 and 3 per enable, camera on the fix, stopped after disable); cadence pending (stationary Mac) |
 | 8 Older-host compatibility | harness passed against 0.4.1 (7 of 8 runs; the latest revision classifies the host as older, asserts no generated client, and passes the default and families runs) | n/a (host ships with the main package; Dart fallback tests) | n/a (same) |
 
 ## Findings
@@ -462,7 +462,7 @@ without a key consumes it exactly once. Regression test:
 probe shows the manual road and the computed route gone after
 `removeLastRoad()` on both planes (table above).
 
-### Finding F — marker long press is not reported (open, framework-side)
+### Finding F — marker long press is not reported (fixed, two layers)
 
 A long press on a marker delivers neither `onGeoPointLongPress` nor a map
 long tap, on iOS (AXe, 1.2 s and 2.5 s holds) and on Android (`input swipe`
@@ -470,10 +470,37 @@ long tap, on iOS (AXe, 1.2 s and 2.5 s holds) and on Android (`input swipe`
 on the empty map is reported. The plugin wires `onMarkerLongPress` through
 the delegate proxy and the framework's icon layer implements `onLongPress`;
 the detection lives in MapCore, which offers no opt-in. Not a typed-route
-regression; worth a manual confirmation on a device and an issue against
-`OSMFlutterFramework`.
+regression. **Confirmed by finger on the iPhone 12 mini** (profile build,
+legacy plane): a 2 s hold on the marker delivered a plain *marker tap* at
+the marker and a *map long tap* at the touch point, never
+`onGeoPointLongPress` — the same as macOS; the A33 with an injected hold
+delivered nothing at all.
+
+**Resolution.** Two defects, both fixed. (1) Plugin: `OSMFlutter`'s
+`onGeoPointLongPress` was dropped inside the widget tree on *every*
+platform — the per-platform `OSMMapWidget` shim did not take it and the
+no-`mapIsLoading` branch did not pass it — so even the icon long presses
+the Android engine emits never reached the application; fixed and pinned by
+`test/geo_point_long_press_plumbing_test.dart`. (2) Engine (Apple): maps-core
+never forwarded raw mouse events on macOS (an `NSClickGestureRecognizer`
+sent `DOWN`+`UP` back to back at release, so the 500 ms press was never
+seen) and dispatched the long press at the drifted touch position on iOS;
+fixed in maps-core `4.0.1-spm.3` (raw `mouseDown`/`mouseDragged`/`mouseUp`
+forwarding, click recognizer removed; long press dispatched at the press
+start), released through `OSMMapCoreIOSFramework` 0.9.3, which the plugin
+now pins. On macOS with the released artifacts the probe delivers exactly
+one `onGeoPointLongPress` per hold on both routes, no trailing tap; map
+long taps, taps, road taps and drags are unchanged; the harness passes.
+An earlier `adb input` hold on Android produces MOVE events, which the
+engine treats as movement — that "nothing" was an injection artifact; a
+finger check on the A33 and on the iPhone with 0.9.3 is still pending.
 
 ### Finding G — a road under a marker wins the tap (informational)
+
+On the iPhone 12 mini (iOS 27.2.1, device), with a finger, the marker won the tap instead (a marker tap was
+delivered, no road tap) where injected taps on the simulator, the Android
+emulator and macOS all let the road win; the hit priority is the
+framework's and may depend on the exact touch.
 
 Tapping a marker that stands on a road reports the road tap, not the marker
 click, identically on both planes and platforms: framework hit priority.
@@ -553,30 +580,128 @@ activated. Not a plugin defect, and it explains why a run that passes when
 watched can hang when launched in the background. The mitigation is in
 "Keeping the Mac rendering" above.
 
-No typed-route defect was found on any platform: every difference the
-probe measured between the planes was identical to the reported precision.
+### Finding M — Android location commands with permission denied were inconsistent (fixed)
+
+With the permission denied on Android, `currentLocation()` and `myLocation()`
+threw a plain `Exception`, `startLocationUpdating()` returned silently, and
+`enableTracking()` never checked permission at all: the request reached the
+host, whose `LocationManager` call raised a `SecurityException` that the
+application received verbatim as a `PlatformException`. Apple already failed
+all four with `GeoPointException('location permission was not granted')`.
+All four Android entry points now request permission first and fail with the
+same `GeoPointException` (it implements `Exception`, so callers catching
+`Exception` are unaffected). Unit tests pin the two stream starts; the
+harness's `TYPED_ROUTES_DENY` step passes on both planes on the A33.
+
+### Finding N — Android activity restoration never reached a recreated map (fixed)
+
+A real `Activity.recreate()` showed the saved state being written
+(`onSaveInstanceState` on the live session) and then dropped: Android
+restores the activity *before* Flutter re-creates the platform view, and the
+plugin registered its save/restore listener per session, so at restore time
+no listener existed and the recreated map never saw `onMapRestored`. The
+unit tests had called `onRestoreInstanceState` on an already-live session,
+which is not the order the platform uses. The plugin-level
+`MapSessionRegistry` now owns the listener, keeps each view's saved state,
+and hands it to the session exactly once when it registers. On the A33,
+two consecutive recreations delivered `mapRestored` once each. ("Don't keep
+activities" is not honored from the setting on this Samsung build; the
+recreation was driven by a temporary `recreate()` hook in the example.)
+
+### Finding O — device tooling (environment, worked around)
+
+- The test tool's VM-service link over Wi‑Fi adb dropped repeatedly a minute
+  or so into a run (the tool either hung or reported `did not complete` and
+  uninstalled the app). The harness now records every step, failures and
+  completion into a file on the device (`TYPED_ROUTES_DEVICE_LOG`), and the
+  device runs were made by launching the built app standalone and reading
+  that file (`adb shell run-as <package> cat files/<name>`).
+- Launched standalone, the test body can run before the engine attaches the
+  surface: the binding then reports a 0×0 view and every map is created at
+  0×0 and never becomes ready. The harness waits for a real view size first
+  (`flutter run -t integration_test/…` had the same race).
+- A **debug** Flutter iOS app cannot be launched standalone on iOS 14+
+  (`Cannot create a FlutterEngine instance in debug mode without Flutter
+  tooling`); the iPhone runs use a **profile** build, which the integration
+  binding supports.
+- The host's Android location rate is a configured 15 s minimum update
+  interval (`requestLocationUpdates` minTime in both providers), which the
+  emulator's slow GPS had masked; the harness windows are sized for it.
+
+Two defects surfaced on the device and were fixed: Finding M (location
+permission handling on Android, pre-existing and route-independent) and
+Finding N (the typed lifecycle route's restoration never reached a
+recreated map). Every payload the probe measured between the planes was
+identical to the reported precision.
+
+## Device pass — Galaxy A33 5G (SM-A336E, Android 16 / API 36), 28 Nov
+
+Toolchain Flutter 3.50.0 / Dart 3.14.0, uncommitted tree after Findings M
+and N. Runs launched standalone (see Finding O), log read from the device;
+GPS fed by a shell test provider
+(`cmd location providers add-test-provider gps` + `set-test-provider-location`,
+one fix per second).
+
+| Check | Result |
+|---|---|
+| Harness (`LOCATION`, `FAMILIES`, `GESTURES`) | **All tests passed** (01:39); host classified current, all 15 generated clients on every attachment |
+| Location | 4 / 4 fresh fixes per plane at the host's 15 s minimum interval, identical on both planes; fix events match `myLocation()` |
+| Tracking | camera followed the fix onto the screen; `disabledTracking` stopped the fixes (0 in 20 s); re-enabled with `enableStopFollow` + `Anchor.left` + direction marker delivered again; camera free after disable |
+| Permission denial (`pm revoke` + user-fixed) | **All tests passed** (00:26) on both planes: all four entry points `GeoPointException`, no fix, camera ok (after Finding M) |
+| Probe (typed and legacy) | marker / map / road taps delivered with identical payloads; road under a marker wins the tap; drag 21 region events at 99–115 ms (mean 104) on both planes; shapes and roads visually removed (`screencap`); **marker long press not delivered** (injected 1.2 s hold) |
+| Activity recreation | `mapRestored` exactly once per `recreate()`, twice in a row (after Finding N) |
+
+Pending on this device: a **finger** long press on the marker (the injected
+hold may not be a faithful long press for the engine), and the permission
+prompt itself (the denied state was arranged with `pm revoke` + user-fixed).
+
+## Device pass — iPhone 12 mini (iOS 27.2.1), 28 Nov
+
+Profile builds launched standalone (Finding O), records read from the app
+container (`devicectl device copy from`). Location permission: allowed
+("While Using the App", set by the person at the phone — iOS kept the
+decision across a reinstall, and "Allow Once" had to be replaced).
+
+| Check | Result |
+|---|---|
+| Harness (`LOCATION`, `FAMILIES`) | **harness completed**; host classified current, all 15 generated clients on every attachment |
+| Location | 4 / 4 fresh fixes per plane, identical ~6.0 s cadence on both planes; fix events match `myLocation()` |
+| Tracking | followed the fix (5 fixes); `disabledTracking` stopped the fixes (0 in 3 s); re-enabled with stop-follow + anchor (4 fixes); camera free after disable |
+| Icons | custom user-location marker mounted at initialization, icon family typed |
+| Probe, legacy plane (by hand) | marker tap, map tap and road tap delivered; **marker long press → plain marker tap + map long tap, never `onGeoPointLongPress`** (Finding F confirmed); marker on a road → the marker won (finger); drag 124 region events at 9–28 ms (every callback), camera where the last event said |
+| Probe, typed plane | not exercised: no touches arrived during the typed pass (the person was not ready yet); the simulator pass covers the typed plane and the hit-testing is shared |
+| Permission denial | pending: needs the app's location setting set to "None" (a reinstall does not reset it) |
 
 ## Remaining device checks
 
-Run the harness and the probe on physical devices, then record device/OS,
-Flutter, commit and the `TYPED_ROUTES_SUMMARY` / `PROBE` lines here:
+Status after the Galaxy A33 pass (above); the iPhone pass follows the same
+list and needs a person at the phone for the prompts and the touches (no
+touch tooling exists for a physical iPhone).
 
-1. **Permissions** — first-launch prompt allow → fixes flow on the typed
-   route; deny → `GeoPointException`; Android `pm revoke` → `GeoPointException`.
-2. **Android activity recreation** — "Don't keep activities", background and
-   return the home page: restoration arrives once through the typed lifecycle
-   route (`onMapRestored`). Apple has no restoration.
-3. **Event rates by hand** — region-change spacing while dragging on both
-   pages (Android ≥ ~100 ms, first immediate, trailing newest; Apple every
-   callback), and location fix spacing with a real GPS (Android ≥ ~1 s).
-4. **Tracking UX** — `enableTracking` / `disabledTracking` with
-   `unFollowUser` and a custom anchor on a real fix stream.
-5. **Visual confirmation on Android** — shapes and roads removed, on a
-   device or a hardware-GPU emulator (the software-GPU emulator cannot
-   screenshot the map surface).
-6. **Marker long press** — confirm Finding F by hand (both example pages).
-7. **macOS location rate** — needs a moving location source; a stationary
-   Mac delivers a single fix. Also the permission **deny** path.
+1. **Permissions** — Android: denied state passed on both planes (`pm
+   revoke` + user-fixed → `GeoPointException`, Finding M); the prompt itself
+   was not exercised. iPhone: **allow** passed on the device; **deny**
+   pending (Settings → Location Services → the app → "None", then one more
+   launch of the deny build).
+2. **Android activity recreation** — **done**: `mapRestored` once per
+   recreation through the typed lifecycle route (Finding N fixed it).
+   Apple has no restoration.
+3. **Event rates** — Android: **done** (drag 99–115 ms, mean 104, on both
+   planes; location fixes at the host's configured 15 s minimum interval on
+   both planes). iPhone: **done** (drag 9–28 ms by hand; location 4 / 4 per
+   plane at ~6.0 s).
+4. **Tracking UX** — Android **done** (follow, stop, re-enable with
+   stop-follow + anchor); macOS **done** with the Mac's own fixes; iPhone
+   **done**.
+5. **Visual confirmation on Android** — **done** on the device (shapes and
+   roads removed, typed = legacy).
+6. **Marker long press** — **fixed** (Finding F: plugin plumbing on all
+   platforms + maps-core 4.0.1-spm.3 / wrapper 0.9.3 on Apple); verified
+   on macOS on both routes with scripted input. A finger check on the
+   iPhone (0.9.3) and on the A33 is pending.
+7. **macOS location rate** — still needs a moving location source; the
+   tracking sub-step passes with the Mac's cached fixes. The permission
+   **deny** path on macOS is pending.
 
 ## Release checklist
 

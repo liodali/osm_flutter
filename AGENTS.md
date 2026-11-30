@@ -134,7 +134,7 @@ osm_flutter/
 ### iOS (shared Darwin)
 - **Flutter baseline**: 3.47.0+ for the main plugin and example; validated with 3.47.1
 - **Language**: Swift
-- **Map Engine**: OSMFlutterFramework (SPM, pinned `OSMMapCoreIOSFramework` 0.9.2 / MapCore 4.0.0)
+- **Map Engine**: OSMFlutterFramework (SPM, pinned `OSMMapCoreIOSFramework` 0.9.3 / maps-core 4.0.1-spm.3)
 - **Min iOS**: 15.6 (framework requires iOS 14)
 - **Toolchain**: Xcode 26+ / Swift 6.2+ (framework uses `swift-tools-version:6.2`)
 - **Location**: `darwin/flutter_osm_plugin/` (one SPM package, selected by

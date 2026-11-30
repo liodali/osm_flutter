@@ -11,6 +11,18 @@
 - Activity restoration is emitted on the typed lifecycle route and buffered
   across the recreation/route-selection race; the legacy event plane is
   unchanged for attachments that do not negotiate.
+- Activity restoration now reaches a recreated map on a real activity
+  recreation (device finding): Android restores the activity before Flutter
+  re-creates the platform view, so the per-session save/restore listeners
+  never saw the restore. The plugin-level `MapSessionRegistry` owns the
+  listener, keeps each view's saved state, and hands it to the session once
+  when it registers.
+- Location permission is requested before every location command on Android:
+  `enableTracking()` and `startLocationUpdating()` used to return silently
+  when it was denied (and `enableTracking()` reached the host, which raised a
+  raw `SecurityException`); `currentLocation()` and `myLocation()` threw a
+  plain `Exception`. All four now fail with
+  `GeoPointException('Location permission not granted')`, matching Apple.
 
 
 - Align `flutter_osm_interface` dependency with the 1.9.0 release
