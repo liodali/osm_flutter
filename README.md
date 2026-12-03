@@ -82,7 +82,7 @@
 Requires **Flutter 3.47.0+**. Add the following to your `pubspec.yaml` file:
 
     dependencies:
-      flutter_osm_plugin: ^3.0.0
+      flutter_osm_plugin: ^5.0.0
 
 > **Android (from 2.1.0):** the Android implementation ships as the endorsed
 > package `flutter_osm_android` and is pulled in automatically — no extra
@@ -100,6 +100,8 @@ Requires **Flutter 3.47.0+**. Add the following to your `pubspec.yaml` file:
 > `ios/README.md`); they should plan a migration to Swift Package Manager.
 
 ## Typed routes (generated channel)
+
+For a short architecture flowchart, see [Pigeon migration](PIGEON_MIGRATION.md).
 
 Since **4.2.0**, `OSMFlutter` routes map commands and native events through
 **typed, generated channels** (Pigeon) on Android, iOS and macOS. This is the
