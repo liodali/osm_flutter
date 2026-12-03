@@ -1,4 +1,29 @@
-## 0.4.1
+## Unreleased
+
+- Generated (Pigeon) bridges for the typed route families — camera, markers,
+  layers, shapes, roads, location, location updates, tracking, user-location
+  icons and the six event families — advertised through the attach-time
+  capability probe (`map#bootstrap#protocol`). Every family stays available
+  on the legacy `MethodChannel`: an attachment uses a generated route only
+  after the plugin negotiates it, a switched host stops emitting that
+  family's legacy message, and the `MapEventCoalescer` rate state is shared
+  by both routes.
+- Activity restoration is emitted on the typed lifecycle route and buffered
+  across the recreation/route-selection race; the legacy event plane is
+  unchanged for attachments that do not negotiate.
+- Activity restoration now reaches a recreated map on a real activity
+  recreation (device finding): Android restores the activity before Flutter
+  re-creates the platform view, so the per-session save/restore listeners
+  never saw the restore. The plugin-level `MapSessionRegistry` owns the
+  listener, keeps each view's saved state, and hands it to the session once
+  when it registers.
+- Location permission is requested before every location command on Android:
+  `enableTracking()` and `startLocationUpdating()` used to return silently
+  when it was denied (and `enableTracking()` reached the host, which raised a
+  raw `SecurityException`); `currentLocation()` and `myLocation()` threw a
+  plain `Exception`. All four now fail with
+  `GeoPointException('Location permission not granted')`, matching Apple.
+
 
 - Align `flutter_osm_interface` dependency with the 1.9.0 release
   (`RoadOption.roadGradientColors`, ignored by this Android host).

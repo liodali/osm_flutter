@@ -305,13 +305,17 @@ class MapController extends BaseMapController {
   /// To disable the rotation of user marker,
   /// change [disableUserMarkerRotation] to true (default : false)
   ///
+  /// [anchor] re-pivots the user markers; leave it null to keep the pivots
+  /// the configured `UserLocationMaker` anchors (or the platform default)
+  /// already have.
   ///
   Future<void> enableTracking({
     bool enableStopFollow = false,
     bool disableUserMarkerRotation = false,
-    Anchor anchor = Anchor.center,
+    Anchor? anchor,
     bool useDirectionMarker = false,
   }) async {
+    await _ensureLocationPermission();
     await osmBaseController.enableTracking(
       enableStopFollow: enableStopFollow,
       disableMarkerRotation: disableUserMarkerRotation,
@@ -335,18 +339,25 @@ class MapController extends BaseMapController {
     // On iOS/macOS the authorization request is handled by the native
     // implementation when tracking starts; on Android it must be requested
     // from Dart through permission_handler first.
+    await _ensureLocationPermission();
+    await osmBaseController.startLocationUpdating();
+  }
+
+  /// Location permission before a location command. On iOS/macOS (and web)
+  /// the native implementation owns the authorization request and reports a
+  /// denial through the same [GeoPointException]; on Android it must be
+  /// requested from Dart first, and a denial fails the command instead of
+  /// reaching the host, which would otherwise surface the platform's
+  /// `SecurityException`.
+  Future<void> _ensureLocationPermission() async {
     if (kIsWeb ||
         defaultTargetPlatform == TargetPlatform.iOS ||
         defaultTargetPlatform == TargetPlatform.macOS) {
-      await osmBaseController.startLocationUpdating();
       return;
     }
-    final hasPermission = await _requestLocationPermission();
-    if (!hasPermission) {
-      return;
+    if (!await _requestLocationPermission()) {
+      throw GeoPointException(msg: 'Location permission not granted');
     }
-
-    await osmBaseController.startLocationUpdating();
   }
 
   Future<bool> _requestLocationPermission() async {
